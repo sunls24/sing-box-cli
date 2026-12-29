@@ -20,14 +20,16 @@ import (
 
 type fakeServer struct {
 	daemon.UnimplementedStartedServiceServer
-	secret    string
-	noMode    bool
-	mu        sync.Mutex
-	selected  string
-	mode      string
-	groupsCh  chan struct{}
-	modeCh    chan struct{}
-	urlTested []string
+	secret         string
+	noMode         bool
+	noStatus       bool
+	mu             sync.Mutex
+	selected       string
+	mode           string
+	statusInterval int64
+	groupsCh       chan struct{}
+	modeCh         chan struct{}
+	urlTested      []string
 }
 
 func (f *fakeServer) checkAuth(ctx context.Context) error {
@@ -117,6 +119,30 @@ func (f *fakeServer) SubscribeClashMode(_ *emptypb.Empty, srv grpc.ServerStreami
 			return srv.Context().Err()
 		}
 	}
+}
+
+func (f *fakeServer) SubscribeStatus(req *daemon.SubscribeStatusRequest, srv grpc.ServerStreamingServer[daemon.Status]) error {
+	if err := f.checkAuth(srv.Context()); err != nil {
+		return err
+	}
+	if f.noStatus {
+		return status.Error(codes.Unimplemented, "status not supported")
+	}
+	f.mu.Lock()
+	f.statusInterval = req.GetInterval()
+	f.mu.Unlock()
+	if err := srv.Send(&daemon.Status{
+		Memory:           42 * 1024 * 1024,
+		ConnectionsIn:    12,
+		ConnectionsOut:   15,
+		TrafficAvailable: true,
+		Uplink:           128 * 1024,
+		Downlink:         3 * 1024 * 1024,
+	}); err != nil {
+		return err
+	}
+	<-srv.Context().Done()
+	return srv.Context().Err()
 }
 
 func (f *fakeServer) SelectOutbound(ctx context.Context, req *daemon.SelectOutboundRequest) (*emptypb.Empty, error) {
@@ -222,15 +248,44 @@ func TestDialAuthAndStreams(t *testing.T) {
 		}
 	}
 
-	ev := waitEvent(EventGroups)
-	if len(ev.Groups) != 1 || ev.Groups[0].Selected != "node-a" {
-		t.Fatalf("unexpected initial groups: %+v", ev.Groups)
+	var gotGroups *Event
+	var gotStatus *Event
+	initDeadline := time.After(3 * time.Second)
+	for gotGroups == nil || gotStatus == nil {
+		select {
+		case ev, ok := <-res.Session.Events():
+			if !ok {
+				t.Fatal("events channel closed unexpectedly")
+			}
+			switch ev.Kind {
+			case EventGroups:
+				v := ev
+				gotGroups = &v
+			case EventStatus:
+				v := ev
+				gotStatus = &v
+			}
+		case <-initDeadline:
+			t.Fatalf("timed out waiting for initial events (groups=%v status=%v)", gotGroups != nil, gotStatus != nil)
+		}
+	}
+	if len(gotGroups.Groups) != 1 || gotGroups.Groups[0].Selected != "node-a" {
+		t.Fatalf("unexpected initial groups: %+v", gotGroups.Groups)
+	}
+	if gotStatus.Status.Memory != 42*1024*1024 || gotStatus.Status.Uplink != 128*1024 || gotStatus.Status.Downlink != 3*1024*1024 || !gotStatus.Status.TrafficAvailable || gotStatus.Status.ActiveConnections() != 12 {
+		t.Fatalf("unexpected status event: %+v", gotStatus.Status)
+	}
+	srv.mu.Lock()
+	gotInterval := srv.statusInterval
+	srv.mu.Unlock()
+	if gotInterval != int64(time.Second) {
+		t.Fatalf("SubscribeStatus interval = %d, want %d", gotInterval, int64(time.Second))
 	}
 
 	if err := res.Session.SelectOutbound("PROXY", "node-b"); err != nil {
 		t.Fatalf("SelectOutbound failed: %v", err)
 	}
-	ev = waitEvent(EventGroups)
+	ev := waitEvent(EventGroups)
 	if ev.Groups[0].Selected != "node-b" {
 		t.Fatalf("expected node-b selected, got %q", ev.Groups[0].Selected)
 	}
@@ -265,6 +320,7 @@ func TestDialAuthAndStreams(t *testing.T) {
 func TestDialNoClashModeDegradesGracefully(t *testing.T) {
 	srv := &fakeServer{
 		noMode:   true,
+		noStatus: true,
 		selected: "node-a",
 		groupsCh: make(chan struct{}, 2),
 		modeCh:   make(chan struct{}, 2),
@@ -279,6 +335,14 @@ func TestDialNoClashModeDegradesGracefully(t *testing.T) {
 
 	if res.Mode.Available {
 		t.Fatalf("expected Mode.Available=false, got %+v", res.Mode)
+	}
+	select {
+	case ev := <-res.Session.Events():
+		if ev.Kind != EventGroups {
+			t.Fatalf("expected EventGroups despite unimplemented status, got %+v", ev)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for EventGroups")
 	}
 }
 

@@ -18,6 +18,10 @@ func (m *Model) View() tea.View {
 
 	b.WriteString(m.renderHeader(w))
 	b.WriteByte('\n')
+	if m.showStatusBar() {
+		b.WriteString(m.renderStatusBar(w))
+		b.WriteByte('\n')
+	}
 	b.WriteString(styleFaint.Render(strings.Repeat("─", w)))
 	b.WriteByte('\n')
 	switch m.uiMode {
@@ -80,6 +84,28 @@ func (m *Model) renderHeader(w int) string {
 	}
 	tabsMaxW := max(10, w-1-lipgloss.Width(gap)-lipgloss.Width(suffix))
 	return " " + fitTabs(tabs, m.backendIdx, "  ", tabsMaxW) + gap + suffix
+}
+
+func (m *Model) renderStatusBar(w int) string {
+	var parts []string
+	var trafficPlain string
+	if m.status.TrafficAvailable {
+		up := client.FormatRate(m.status.Uplink)
+		down := client.FormatRate(m.status.Downlink)
+		parts = append(parts, styleAccent.Render("↑")+" "+up+"  "+styleGreen.Render("↓")+" "+down)
+		trafficPlain = "↑ " + up + "  ↓ " + down
+	}
+	if m.status.Memory > 0 {
+		parts = append(parts, styleMuted.Render(client.FormatBytes(m.status.Memory)))
+	}
+	parts = append(parts, styleMuted.Render(fmt.Sprintf("%d 连接", m.status.ActiveConnections())))
+
+	maxW := max(10, w-1)
+	joined := fitJoined(parts, "  "+styleFaint.Render("·")+"  ", maxW)
+	if joined == "" && trafficPlain != "" {
+		joined = styleMuted.Render(truncate(trafficPlain, maxW))
+	}
+	return " " + joined
 }
 
 func (m *Model) renderBody(w int) string {
@@ -390,7 +416,7 @@ func (m *Model) renderFooter(w int) string {
 	}
 
 	lines = append(lines, styleFaint.Render(strings.Repeat("─", w)))
-	lines = append(lines, " "+fitHelp(parts, w-1))
+	lines = append(lines, " "+fitJoined(parts, "  ", w-1))
 	return strings.Join(lines, "\n")
 }
 
@@ -452,26 +478,27 @@ func fitTabs(tabs []string, active int, sep string, maxW int) string {
 	}
 }
 
-func fitHelp(parts []string, maxW int) string {
+func fitJoined(parts []string, sep string, maxW int) string {
 	if len(parts) == 0 || maxW <= 0 {
 		return ""
 	}
+	sepW := lipgloss.Width(sep)
 	var out strings.Builder
 	used := 0
 	for _, p := range parts {
 		pw := lipgloss.Width(p)
-		sep := 0
+		extra := pw
 		if used > 0 {
-			sep = 2
+			extra += sepW
 		}
-		if used+sep+pw > maxW {
+		if used+extra > maxW {
 			break
 		}
-		if sep > 0 {
-			out.WriteString("  ")
+		if used > 0 {
+			out.WriteString(sep)
 		}
 		out.WriteString(p)
-		used += sep + pw
+		used += extra
 	}
 	return out.String()
 }

@@ -542,3 +542,70 @@ func TestBackendFormLifecycleAndInitialSetup(t *testing.T) {
 		}
 	})
 }
+
+func TestStatusBarRenderAndLifecycle(t *testing.T) {
+	m := NewModel(context.Background(), config.Resolved{
+		Backends: []config.Backend{
+			{Name: "a", URL: "http://127.0.0.1:9090"},
+			{Name: "b", URL: "http://127.0.0.1:9091"},
+		},
+	}, func(_ context.Context, _, _ string) (client.ConnectResult, error) {
+		return client.ConnectResult{Session: newMockSession()}, nil
+	})
+	m.sessionID = 1
+	m.session = newMockSession()
+	m.connState = stateConnected
+	m.width = 80
+	m.height = 12
+
+	items := make([]client.Node, 10)
+	for i := range items {
+		items[i] = client.Node{Tag: fmt.Sprintf("n%02d", i), Type: "trojan"}
+	}
+	m.applyGroups([]client.Group{{Tag: "PROXY", Type: "selector", Selectable: true, Selected: "n09", Items: items}})
+
+	rowsBefore := m.visibleRows()
+	st := client.Status{
+		Memory:           42 * 1024 * 1024,
+		ConnectionsIn:    18,
+		ConnectionsOut:   25,
+		TrafficAvailable: true,
+		Uplink:           128 * 1024,
+		Downlink:         3 * 1024 * 1024,
+	}
+	m.Update(sessionEventMsg{sessionID: 1, event: client.Event{Kind: client.EventStatus, Status: st}})
+	if m.visibleRows() != rowsBefore-1 {
+		t.Fatalf("visibleRows = %d, want %d", m.visibleRows(), rowsBefore-1)
+	}
+	view := m.View().Content
+	for _, want := range []string{"↑", "128 KB/s", "↓", "3.0 MB/s", "42.0 MB", "18 连接"} {
+		if !strings.Contains(view, want) {
+			t.Fatalf("expected %q in status bar:\n%s", want, view)
+		}
+	}
+
+	// Cursor at last row stays visible after help overlay receives status updates.
+	m.Update(keyRune('?'))
+	m.Update(sessionEventMsg{sessionID: 1, event: client.Event{Kind: client.EventStatus, Status: st}})
+	m.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
+	if m.nodeIdx < m.scrollOffset || m.nodeIdx >= m.scrollOffset+m.visibleRows() {
+		t.Fatalf("cursor out of view after closing help: nodeIdx=%d scroll=%d vis=%d", m.nodeIdx, m.scrollOffset, m.visibleRows())
+	}
+
+	// Traffic unavailable hides rates and falls back to ConnectionsOut; backend switch resets status.
+	m.Update(sessionEventMsg{
+		sessionID: 1,
+		event: client.Event{
+			Kind:   client.EventStatus,
+			Status: client.Status{Memory: 32 * 1024 * 1024, ConnectionsOut: 7},
+		},
+	})
+	view = m.View().Content
+	if strings.Contains(view, "↑") || !strings.Contains(view, "32.0 MB") || !strings.Contains(view, "7 连接") {
+		t.Fatalf("unexpected fallback status bar:\n%s", view)
+	}
+	m.Update(tea.KeyPressMsg{Code: tea.KeyTab})
+	if m.hasStatus || m.showStatusBar() {
+		t.Fatal("status should be reset when switching backend")
+	}
+}

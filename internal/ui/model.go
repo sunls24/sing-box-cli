@@ -114,6 +114,8 @@ type Model struct {
 	connErr       string
 	version       client.VersionInfo
 	mode          client.ClashModeState
+	status        client.Status
+	hasStatus     bool
 	groups        []client.Group
 
 	groupIdx     int
@@ -246,9 +248,18 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		case client.EventMode:
 			m.mode.Current = msg.event.Mode
+		case client.EventStatus:
+			wasShown := m.showStatusBar()
+			m.status = msg.event.Status
+			m.hasStatus = true
+			if !wasShown && m.showStatusBar() {
+				m.ensureCursorVisible()
+			}
 		case client.EventError:
 			m.connState = stateError
 			m.connErr = client.FormatError(msg.event.Err)
+			m.status = client.Status{}
+			m.hasStatus = false
 			m.clearTests()
 			m.closeSession()
 			return m, nil
@@ -371,6 +382,7 @@ func (m *Model) handleHelpKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m, tea.Quit
 	case "?", "esc", "q":
 		m.uiMode = modeNormal
+		m.ensureCursorVisible()
 		return m, nil
 	}
 	return m, nil
@@ -396,6 +408,8 @@ func (m *Model) resetSessionState() {
 	m.connErr = ""
 	m.version = client.VersionInfo{}
 	m.mode = client.ClashModeState{}
+	m.status = client.Status{}
+	m.hasStatus = false
 	m.groups = nil
 	m.groupIdx = 0
 	m.nodeIdx = 0
@@ -891,9 +905,16 @@ func (m *Model) hasFooterNotice() bool {
 	return m.connState == stateConnected && m.version.APIVersion != 0 && m.version.APIVersion != daemon.APIVersion
 }
 
+func (m *Model) showStatusBar() bool {
+	return m.uiMode != modeForm && m.uiMode != modeHelp && m.connState == stateConnected && m.hasStatus
+}
+
 func (m *Model) visibleRows() int {
-	// Header (1 + divider) + body padding (2) + group header (1-2) + footer (2-3).
+	// Header (1 + optional status + divider) + body padding (2) + group header (1-2) + footer (2-3).
 	reserved := 7
+	if m.showStatusBar() {
+		reserved++
+	}
 	if len(m.groups) > 1 {
 		reserved++
 	}

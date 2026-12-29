@@ -148,6 +148,12 @@ func TestBackendsCommandNoSecretLeak(t *testing.T) {
 func TestStatusCommandAndBackendOverride(t *testing.T) {
 	sess := newFakeSession()
 	sess.events <- client.Event{
+		Kind: client.EventStatus,
+		Status: client.Status{
+			Memory: 42 * 1024 * 1024,
+		},
+	}
+	sess.events <- client.Event{
 		Kind: client.EventGroups,
 		Groups: []client.Group{{
 			Tag:        "PROXY",
@@ -190,12 +196,15 @@ func TestStatusCommandAndBackendOverride(t *testing.T) {
 	if out.Backend != "beta" || out.Version != "1.14.10" || out.Mode.Current != "Rule" || len(out.Groups) != 1 {
 		t.Fatalf("unexpected status output: %+v", out)
 	}
+	if out.MemoryBytes == nil || *out.MemoryBytes != 42*1024*1024 {
+		t.Fatalf("expected memory_bytes=%d, got %v", 42*1024*1024, out.MemoryBytes)
+	}
 	items := out.Groups[0].Items
 	if items[0].DelayMs == nil || *items[0].DelayMs != 120 || items[1].DelayMs == nil || *items[1].DelayMs != 0 || items[2].DelayMs != nil {
 		t.Fatalf("expected delay_ms=[120, 0, null], got %+v", items)
 	}
 
-	// Text mode distinguishes tested 0ms from untested --.
+	// Text mode distinguishes tested 0ms from untested -- and prints memory when available.
 	sessText := newFakeSession()
 	sessText.events <- client.Event{
 		Kind: client.EventGroups,
@@ -210,6 +219,10 @@ func TestStatusCommandAndBackendOverride(t *testing.T) {
 			},
 		}},
 	}
+	sessText.events <- client.Event{
+		Kind:   client.EventStatus,
+		Status: client.Status{Memory: 42 * 1024 * 1024},
+	}
 	r.Dial = func(ctx context.Context, rawURL, secret string) (client.ConnectResult, error) {
 		return client.ConnectResult{Session: sessText, Version: client.VersionInfo{Version: "1.14.10"}}, nil
 	}
@@ -218,8 +231,26 @@ func TestStatusCommandAndBackendOverride(t *testing.T) {
 		t.Fatalf("text status failed: %v", err)
 	}
 	text := buf.String()
-	if !strings.Contains(text, "0ms") || !strings.Contains(text, "--") {
-		t.Fatalf("expected both 0ms and -- in status text:\n%s", text)
+	if !strings.Contains(text, "0ms") || !strings.Contains(text, "--") || !strings.Contains(text, "memory:  42.0 MB") {
+		t.Fatalf("expected 0ms, -- and memory in status text:\n%s", text)
+	}
+
+	// Missing status event degrades cleanly after grace timeout without memory line.
+	sessNoStatus := newFakeSession()
+	sessNoStatus.events <- client.Event{
+		Kind:   client.EventGroups,
+		Groups: []client.Group{{Tag: "PROXY", Type: "selector", Selected: "direct"}},
+	}
+	r.statusGrace = 10 * time.Millisecond
+	r.Dial = func(ctx context.Context, rawURL, secret string) (client.ConnectResult, error) {
+		return client.ConnectResult{Session: sessNoStatus, Version: client.VersionInfo{Version: "1.14.10"}}, nil
+	}
+	buf.Reset()
+	if err := r.Run(context.Background(), sampleResolved(), Options{Args: []string{"status"}}); err != nil {
+		t.Fatalf("status without EventStatus failed: %v", err)
+	}
+	if strings.Contains(buf.String(), "memory:") {
+		t.Fatalf("unexpected memory line when status unavailable:\n%s", buf.String())
 	}
 }
 

@@ -20,6 +20,7 @@ import (
 const (
 	maxConcurrentTests     = 10
 	defaultInitialTimeout  = 5 * time.Second
+	defaultStatusGrace     = 150 * time.Millisecond
 	defaultNodeTestTimeout = 16 * time.Second
 	maxGroupTestTimeout    = 90 * time.Second
 )
@@ -166,6 +167,7 @@ type Runner struct {
 	Dial             client.DialFunc
 	groupTestTimeout time.Duration
 	nodeTestTimeout  time.Duration
+	statusGrace      time.Duration
 }
 
 func (r *Runner) out() io.Writer {
@@ -195,6 +197,13 @@ func (r *Runner) nodeTimeout() time.Duration {
 		return r.nodeTestTimeout
 	}
 	return defaultNodeTestTimeout
+}
+
+func (r *Runner) statusGraceTimeout() time.Duration {
+	if r.statusGrace > 0 {
+		return r.statusGrace
+	}
+	return defaultStatusGrace
 }
 
 // Run dispatches the subcommand in opts.Args.
@@ -255,12 +264,13 @@ type groupItem struct {
 }
 
 type statusOutput struct {
-	Backend    string      `json:"backend"`
-	URL        string      `json:"url"`
-	Version    string      `json:"version"`
-	APIVersion int32       `json:"api_version"`
-	Mode       modeInfo    `json:"mode"`
-	Groups     []groupItem `json:"groups"`
+	Backend     string      `json:"backend"`
+	URL         string      `json:"url"`
+	Version     string      `json:"version"`
+	APIVersion  int32       `json:"api_version"`
+	MemoryBytes *uint64     `json:"memory_bytes,omitempty"`
+	Mode        modeInfo    `json:"mode"`
+	Groups      []groupItem `json:"groups"`
 }
 
 type selectOutput struct {
@@ -351,16 +361,23 @@ func (r *Runner) runStatus(ctx context.Context, resolved config.Resolved, opts O
 	}
 	defer res.Session.Close()
 
-	groups, err := r.waitInitialGroups(ctx, res.Session)
+	groups, st, err := r.waitInitialStatus(ctx, res.Session)
 	if err != nil {
 		return err
 	}
 
+	var memPtr *uint64
+	if st != nil && st.Memory > 0 {
+		m := st.Memory
+		memPtr = &m
+	}
+
 	out := statusOutput{
-		Backend:    backend.Name,
-		URL:        backend.URL,
-		Version:    res.Version.Version,
-		APIVersion: res.Version.APIVersion,
+		Backend:     backend.Name,
+		URL:         backend.URL,
+		Version:     res.Version.Version,
+		APIVersion:  res.Version.APIVersion,
+		MemoryBytes: memPtr,
 		Mode: modeInfo{
 			Available: res.Mode.Available,
 			Current:   res.Mode.Current,
@@ -380,6 +397,9 @@ func (r *Runner) runStatus(ctx context.Context, resolved config.Resolved, opts O
 	}
 	if out.Mode.Available {
 		fmt.Fprintf(w, "mode:    %s (%s)\n", out.Mode.Current, strings.Join(out.Mode.Modes, ", "))
+	}
+	if out.MemoryBytes != nil {
+		fmt.Fprintf(w, "memory:  %s\n", client.FormatBytes(*out.MemoryBytes))
 	}
 	for _, g := range out.Groups {
 		fmt.Fprintf(w, "\n[%s] %s -> %s\n", g.Tag, g.Type, g.Selected)
@@ -799,6 +819,65 @@ func (r *Runner) dial(ctx context.Context, backend config.Backend) (client.Conne
 		return client.ConnectResult{}, fmt.Errorf("连接后端 %s 失败: %s", backend.Name, client.FormatError(err))
 	}
 	return res, nil
+}
+
+func (r *Runner) waitInitialStatus(ctx context.Context, sess client.Session) ([]client.Group, *client.Status, error) {
+	timer := time.NewTimer(defaultInitialTimeout)
+	defer timer.Stop()
+	timerCh := timer.C
+
+	var (
+		groups    []client.Group
+		hasGroups bool
+		st        *client.Status
+		grace     *time.Timer
+		graceCh   <-chan time.Time
+	)
+	defer func() {
+		if grace != nil {
+			grace.Stop()
+		}
+	}()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return nil, nil, ctx.Err()
+		case <-timerCh:
+			return nil, nil, errors.New("获取分组列表超时")
+		case <-graceCh:
+			return groups, st, nil
+		case ev, ok := <-sess.Events():
+			if !ok {
+				if hasGroups {
+					return groups, st, nil
+				}
+				return nil, nil, errors.New("连接已关闭")
+			}
+			switch ev.Kind {
+			case client.EventError:
+				return nil, nil, fmt.Errorf("获取分组列表失败: %s", client.FormatError(ev.Err))
+			case client.EventStatus:
+				v := ev.Status
+				st = &v
+				if hasGroups {
+					return groups, st, nil
+				}
+			case client.EventGroups:
+				groups = ev.Groups
+				hasGroups = true
+				if st != nil {
+					return groups, st, nil
+				}
+				if grace == nil {
+					timer.Stop()
+					timerCh = nil
+					grace = time.NewTimer(r.statusGraceTimeout())
+					graceCh = grace.C
+				}
+			}
+		}
+	}
 }
 
 func (r *Runner) waitInitialGroups(ctx context.Context, sess client.Session) ([]client.Group, error) {

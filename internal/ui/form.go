@@ -113,6 +113,7 @@ func (m *Model) handleFormKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		}
 		m.uiMode = modeNormal
 		m.form = nil
+		m.ensureCursorVisible()
 		return m, nil
 
 	case "tab", "down":

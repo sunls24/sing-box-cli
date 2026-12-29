@@ -28,6 +28,7 @@ const (
 	dialMinTimeout = 3 * time.Second
 	probeTimeout   = 4 * time.Second
 	controlTimeout = 5 * time.Second
+	statusInterval = time.Second
 )
 
 type VersionInfo struct {
@@ -56,11 +57,30 @@ type ClashModeState struct {
 	Current   string
 }
 
+type Status struct {
+	Memory           uint64
+	ConnectionsIn    int32
+	ConnectionsOut   int32
+	TrafficAvailable bool
+	Uplink           int64
+	Downlink         int64
+}
+
+// ActiveConnections returns tracked inbound connections when traffic accounting
+// is enabled, falling back to outbound connection count otherwise.
+func (s Status) ActiveConnections() int32 {
+	if s.TrafficAvailable {
+		return s.ConnectionsIn
+	}
+	return s.ConnectionsOut
+}
+
 type EventKind uint8
 
 const (
 	EventGroups EventKind = iota
 	EventMode
+	EventStatus
 	EventError
 )
 
@@ -68,6 +88,7 @@ type Event struct {
 	Kind   EventKind
 	Groups []Group
 	Mode   string
+	Status Status
 	Err    error
 }
 
@@ -177,10 +198,14 @@ func Dial(parent context.Context, rawURL, secret string) (ConnectResult, error) 
 
 func (s *grpcSession) startStreams(watchMode bool) {
 	var wg sync.WaitGroup
-	wg.Add(1)
+	wg.Add(2)
 	go func() {
 		defer wg.Done()
 		s.watchGroups()
+	}()
+	go func() {
+		defer wg.Done()
+		s.watchStatus()
 	}()
 	if watchMode {
 		wg.Add(1)
@@ -237,6 +262,42 @@ func (s *grpcSession) watchMode() {
 		if !s.emit(Event{
 			Kind: EventMode,
 			Mode: msg.GetMode(),
+		}) {
+			return
+		}
+	}
+}
+
+func (s *grpcSession) watchStatus() {
+	stream, err := s.rpc.SubscribeStatus(s.ctx, &daemon.SubscribeStatusRequest{
+		Interval: int64(statusInterval),
+	})
+	if err != nil {
+		if status.Code(err) == codes.NotFound || status.Code(err) == codes.Unimplemented {
+			return
+		}
+		s.reportFatal(err)
+		return
+	}
+	for {
+		msg, err := stream.Recv()
+		if err != nil {
+			if status.Code(err) == codes.NotFound || status.Code(err) == codes.Unimplemented {
+				return
+			}
+			s.reportFatal(err)
+			return
+		}
+		if !s.emit(Event{
+			Kind: EventStatus,
+			Status: Status{
+				Memory:           msg.GetMemory(),
+				ConnectionsIn:    msg.GetConnectionsIn(),
+				ConnectionsOut:   msg.GetConnectionsOut(),
+				TrafficAvailable: msg.GetTrafficAvailable(),
+				Uplink:           msg.GetUplink(),
+				Downlink:         msg.GetDownlink(),
+			},
 		}) {
 			return
 		}
@@ -407,6 +468,33 @@ func convertGroups(pb *daemon.Groups) []Group {
 		})
 	}
 	return out
+}
+
+// FormatBytes formats a byte count into a compact human-readable string.
+func FormatBytes(b uint64) string {
+	const unit = 1024
+	if b < unit {
+		return fmt.Sprintf("%d B", b)
+	}
+	units := []string{"KB", "MB", "GB", "TB"}
+	val := float64(b)
+	idx := -1
+	for val >= unit && idx+1 < len(units) {
+		val /= unit
+		idx++
+	}
+	if val >= 100 {
+		return fmt.Sprintf("%.0f %s", val, units[idx])
+	}
+	return fmt.Sprintf("%.1f %s", val, units[idx])
+}
+
+// FormatRate formats a bytes-per-second rate into a compact string.
+func FormatRate(bps int64) string {
+	if bps < 0 {
+		bps = 0
+	}
+	return FormatBytes(uint64(bps)) + "/s"
 }
 
 // CanTestProgressive reports whether a group can be URL-tested node by node
